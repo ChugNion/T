@@ -67,10 +67,12 @@
 | `api/v1/` | HTTP routes, request validation, auth (later) |
 | `core/` | Settings, logging, security helpers |
 | `db/` | SQLAlchemy engine, session, base model |
-| `models/` | ORM entities |
+| `models/` | ORM entities (no business logic) |
 | `schemas/` | Pydantic DTOs (API ↔ service boundary) |
+| `repositories/` | CRUD / queries (DB access only) |
 | `services/` | Business logic (no HTTP, no raw SQL in routes) |
-| `scrapers/` | Source-specific fetch (Reddit via PRAW) |
+| `clients/reddit/` | Transport abstraction (`json`, `praw`, future `oauth`) |
+| `scrapers/` | Fetch orchestration + normalization (transport-agnostic) |
 | `workers/` | Celery app + task definitions |
 | `ai/` (M3+) | Prompts, OpenAI client wrappers |
 
@@ -87,6 +89,22 @@
 - **Config:** `pydantic-settings` from `.env`
 - **Ids:** UUID primary keys; external IDs (Reddit) unique per source
 - **Timestamps:** `created_at`, `updated_at` on all entities
+
+---
+
+## 3b. Reddit Ingestion Transports
+
+```
+RedditTransport (interface)
+    ├── JsonRedditTransport   — public .json via httpx (default, no OAuth)
+    ├── PrawRedditTransport   — OAuth via PRAW SDK
+    └── (future) OAuthRedditTransport — direct api.reddit.com HTTP
+
+parsers.py → RedditRawSubmission / RedditRawComment
+normalize.py → RedditNormalizedPost / RedditNormalizedComment
+```
+
+Select via `REDDIT_TRANSPORT=json|praw`. Raw payloads include `transport` + `api_payload` for audit.
 
 ---
 
@@ -119,91 +137,78 @@
 
 ---
 
-## 5. Database Schema (MVP)
+## 5. Database Schema (M2 — implemented)
+
+### Entity relationship
+
+```
+sources ──┬──< scrape_jobs
+          └──< posts ──< comments
+
+pain_points ──< opportunities
+     │
+     └── evidence_post_ids[]  → posts.id (logical, not FK)
+```
+
+### Tables
+
+| Table | Purpose |
+|-------|---------|
+| `sources` | Platform registry (`reddit`, later `hackernews`) |
+| `scrape_jobs` | One ingestion run (subreddit, status, counts) |
+| `posts` | Normalized submissions; deduped by `(source_id, external_id)` |
+| `comments` | Comments on a post; deduped by `(post_id, external_id)` |
+| `pain_points` | Recurring problem themes + optional `embedding vector(384)` |
+| `opportunities` | Startup ideas linked to a pain point |
+
+All tables use **UUID PKs** and **`created_at` / `updated_at`** (see `app/models/mixins.py`).
+
+### Key constraints
+
+- `posts`: `UNIQUE(source_id, external_id)` — idempotent scrapes
+- `comments`: `UNIQUE(post_id, external_id)` — idempotent comment ingest
+- `scrape_jobs` → `sources` **CASCADE**; `posts` → `scrape_jobs` **SET NULL**
+- `comments` → `posts` **CASCADE**; `opportunities` → `pain_points` **CASCADE**
+
+### Indexes (query patterns)
+
+| Index | Supports |
+|-------|----------|
+| `ix_posts_subreddit_scraped` | Recent posts per subreddit |
+| `ix_posts_source_scraped` | Source-scoped feeds |
+| `ix_scrape_jobs_status_created` | Job queue / monitoring |
+| `ix_pain_points_subreddit_mentions` | Top pain points by subreddit |
+| `ix_opportunities_overall_score` | Ranked idea leaderboard |
+
+### Migrations
+
+| Revision | Content |
+|----------|---------|
+| `20260517_0001` | `CREATE EXTENSION vector` |
+| `20260517_0002` | All domain tables + seed `sources.name = 'reddit'` |
+
+### Code layout
+
+- **ORM:** `backend/app/models/*.py`
+- **API DTOs:** `backend/app/schemas/*.py` (separate from ORM)
+- **DB access:** `backend/app/repositories/*.py`
+
+### Vector search (Phase 2 — column ready)
+
+`pain_points.embedding` is `vector(384)` (nullable). When populated:
 
 ```sql
--- Extensions
-CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+SELECT id, label, embedding <=> :query_embedding AS distance
+FROM pain_points
+WHERE embedding IS NOT NULL
+ORDER BY distance
+LIMIT 20;
+```
 
--- Enum-like via VARCHAR for MVP simplicity
-CREATE TABLE sources (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name VARCHAR(50) NOT NULL UNIQUE,  -- 'reddit'
-    config JSONB DEFAULT '{}',
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
+Add HNSW index when row count > ~10k:
 
-CREATE TABLE scrape_jobs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_id UUID REFERENCES sources(id),
-    subreddit VARCHAR(100),
-    status VARCHAR(20) DEFAULT 'pending',  -- pending|running|done|failed
-    posts_fetched INT DEFAULT 0,
-    error_message TEXT,
-    started_at TIMESTAMPTZ,
-    finished_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE TABLE posts (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_id UUID REFERENCES sources(id),
-    external_id VARCHAR(50) NOT NULL,  -- Reddit post id
-    subreddit VARCHAR(100),
-    title TEXT,
-    body TEXT,
-    author VARCHAR(100),
-    url TEXT,
-    score INT DEFAULT 0,
-    num_comments INT DEFAULT 0,
-    scraped_at TIMESTAMPTZ DEFAULT NOW(),
-    posted_at TIMESTAMPTZ,
-    raw JSONB,
-    UNIQUE(source_id, external_id)
-);
-
-CREATE TABLE comments (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    post_id UUID REFERENCES posts(id) ON DELETE CASCADE,
-    external_id VARCHAR(50) NOT NULL,
-    body TEXT,
-    author VARCHAR(100),
-    score INT DEFAULT 0,
-    posted_at TIMESTAMPTZ,
-    raw JSONB,
-    UNIQUE(post_id, external_id)
-);
-
-CREATE TABLE pain_points (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    label VARCHAR(255) NOT NULL,
-    description TEXT,
-    subreddit VARCHAR(100),
-    mention_count INT DEFAULT 1,
-    severity_score FLOAT,  -- 0-1 from LLM
-    evidence_post_ids UUID[],
-    first_seen_at TIMESTAMPTZ DEFAULT NOW(),
-    last_seen_at TIMESTAMPTZ DEFAULT NOW(),
-    -- Phase 2:
-    embedding vector(384)  -- sentence-transformers dimension
-);
-
-CREATE TABLE opportunities (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    pain_point_id UUID REFERENCES pain_points(id),
-    title VARCHAR(255) NOT NULL,
-    pitch TEXT,
-    target_user TEXT,
-    monetization_hint TEXT,
-    feasibility_score FLOAT,
-    market_score FLOAT,
-    overall_score FLOAT,
-    created_at TIMESTAMPTZ DEFAULT NOW()
-);
-
-CREATE INDEX idx_posts_subreddit_scraped ON posts(subreddit, scraped_at DESC);
-CREATE INDEX idx_pain_points_subreddit ON pain_points(subreddit, mention_count DESC);
+```sql
+CREATE INDEX ON pain_points USING hnsw (embedding vector_cosine_ops);
 ```
 
 ---

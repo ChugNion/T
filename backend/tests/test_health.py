@@ -31,13 +31,28 @@ def test_v1_readiness_structure(client):
 
 
 @pytest.mark.integration
-def test_v1_readiness_all_up(client):
+def test_v1_readiness_all_up():
     """Requires: docker compose up -d (postgres + redis)."""
-    response = client.get("/api/v1/status")
-    data = response.json()
-    if not data["ready"]:
-        pytest.skip("Postgres or Redis not available — start docker compose")
-    assert response.status_code == 200
-    assert data["status"] == "ready"
-    assert data["checks"]["postgres"]["status"] == "up"
-    assert data["checks"]["redis"]["status"] == "up"
+    import asyncio
+
+    from app.core.config import get_settings
+    from app.db.redis import close_redis, init_redis
+    from app.db.session import dispose_db, init_db
+    from app.services.health import HealthService
+
+    async def _run() -> None:
+        settings = get_settings()
+        init_db(settings.database_url)
+        init_redis(settings.redis_url)
+        try:
+            payload = await HealthService.readiness()
+            if not payload["ready"]:
+                pytest.skip("Postgres or Redis not available — start docker compose")
+            assert payload["status"] == "ready"
+            assert payload["checks"]["postgres"]["status"] == "up"
+            assert payload["checks"]["redis"]["status"] == "up"
+        finally:
+            await close_redis()
+            await dispose_db()
+
+    asyncio.run(_run())

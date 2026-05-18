@@ -25,67 +25,77 @@ Autonomous AI + data loop that discovers rising trends, pain points, and startup
 
 **Goal:** Repo structure, docs, Docker dev stack, skeleton API.
 
-**Deliverables:** `docs/ARCHITECTURE.md`, monorepo layout, `docker-compose.yml`, FastAPI/Next shells.
-
 ---
 
 ### ✅ M1 — Backend Foundation
 
-**Goal:** Production-ready API foundation with Postgres, Redis, Alembic, logging, health checks.
+**Goal:** Postgres, Redis, Alembic, logging, health checks.
+
+---
+
+### ✅ M2 — Database Schema & Domain Models
+
+**Goal:** ORM models, repositories, domain tables, pgvector column.
+
+---
+
+### ✅ M3A — Reddit Client Foundation
+
+**Goal:** Fetch + normalize Reddit data without persistence or workers.
 
 **Deliverables:**
-- [x] Settings (`pydantic-settings`) with `.env` from `backend/` or repo root
-- [x] Async SQLAlchemy engine + session DI (`app/db/session.py`)
-- [x] Async Redis pool (`app/db/redis.py`)
-- [x] SQLAlchemy `Base` + Alembic wired (`alembic/env.py`)
-- [x] Initial migration: `pgvector` extension
-- [x] Structured logging (JSON in prod, readable in dev)
-- [x] Global exception handlers (consistent `{ error: { code, message } }`)
-- [x] Lifespan: init/dispose DB + Redis on startup/shutdown
-- [x] `GET /health`, `GET /api/v1/health` (liveness)
-- [x] `GET /api/v1/status` (readiness — Postgres + Redis, 503 if degraded)
-- [x] Docker Compose `api` service
-- [x] Pytest suite (unit + optional integration marker)
+- [x] Model fields: `normalized_text`, `language`, `engagement_score` (posts), `processed_at`
+- [x] Alembic `20260517_0003` — content normalization columns
+- [x] `app/clients/reddit/` — transport abstraction (`json` + `praw` adapters)
+- [x] `app/clients/reddit_client.py` — backward-compatible facade
+- [x] `app/scrapers/normalize.py` — pure normalization functions
+- [x] `app/scrapers/reddit.py` — `RedditScraper` orchestration
+- [x] `app/schemas/reddit.py` — raw vs normalized DTOs
+- [x] Reddit env config (`REDDIT_*` retries, intervals)
+- [x] Unit tests: `test_reddit_normalize.py`, `test_reddit_client.py`
 
 **How to verify:**
 ```bash
-docker compose up -d
-cd backend && pip install -r requirements.txt
+cd backend
 alembic upgrade head
-uvicorn app.main:app --reload
-curl http://localhost:8000/health
-curl http://localhost:8000/api/v1/status
-pytest tests/ -v
-pytest tests/ -v -m integration   # all deps up
+pytest tests/test_reddit_normalize.py tests/test_reddit_client.py -v
+# Live API (requires credentials in .env):
+# python -c "from app.scrapers.reddit import RedditScraper; print(len(RedditScraper().fetch_normalized_posts('SaaS', limit=3)))"
 ```
 
 ---
 
-### ⬜ M2 — Database Schema & Domain Models
+### ✅ M3B-0 — End-to-End Ingestion Validation
 
-**Goal:** Persistent storage for Reddit posts, comments, pain points, ideas.
+**Goal:** Validate transport → normalize → persist with idempotent upserts.
 
-**Tasks:**
-- SQLAlchemy models: `Source`, `Post`, `Comment`, `PainPoint`, `Opportunity`, `ScrapeJob`
-- Alembic migration for all tables + indexes
-- Repository/service layer stubs
+**Deliverables:**
+- [x] `RedditIngestionService` — transactional ingest for one subreddit
+- [x] Post/comment `upsert` by external id
+- [x] `ScrapeJob` lifecycle: pending → running → done (failed job on rollback)
+- [x] Preserves `raw` JSONB + updates `normalized_text` on re-scrape
+- [x] Debug logging at INFO/DEBUG
+- [x] E2E tests: `tests/test_ingestion_e2e.py` (mock transport + Postgres)
 
-**Exit criteria:** `alembic upgrade head` creates all tables; CRUD smoke test passes.
+**How to verify:**
+```bash
+docker compose up -d postgres
+cd backend && alembic upgrade head
+pytest tests/test_ingestion_e2e.py -v
+```
 
 ---
 
-### ⬜ M3 — Reddit Scraper (PRAW)
+### ⬜ M3B-1 — Celery + Scrape API
 
-**Goal:** Ingest posts + comments from target subreddits.
+**Goal:** Async orchestration and HTTP trigger.
 
 **Tasks:**
-- Reddit API credentials via env
-- `scrapers/reddit.py` — fetch hot/new/top by subreddit
-- Celery task `scrape_subreddit`
-- Dedup by Reddit ID
-- Store raw JSON + normalized fields
+- Celery task wrapping `RedditIngestionService`
+- `POST /api/v1/scrape`
+- Beat schedule for watch subreddits
 
-**Exit criteria:** Manual trigger scrapes r/SaaS; rows in `posts` / `comments`.
+**Exit criteria:** API trigger → background job → rows in `posts`.
 
 ---
 
@@ -109,7 +119,7 @@ pytest tests/ -v -m integration   # all deps up
 
 ### 🔮 Phase 2 (Post-MVP)
 
-- Embeddings + pgvector clustering
+- Embeddings on `normalized_text` (not raw JSONB)
 - Trend / virality scoring
 - Multi-source scrapers (HN, PH, X)
 
@@ -117,6 +127,6 @@ pytest tests/ -v -m integration   # all deps up
 
 ## Current Status
 
-**Active milestone:** M1 complete → **Next: M2 (Database Schema & Domain Models)**
+**Active milestone:** M3B-0 complete → **Next: M3B-1 (Celery + Scrape API)**
 
 **Last updated:** 2026-05-17

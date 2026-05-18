@@ -78,4 +78,4 @@ trend-hunter-agent/
 
 ## Current Milestone
 
-**M1 Backend Foundation complete** — Next: **M2 Database Schema & Domain Models**
+**M3B-0 Ingestion E2E complete** — Next: **M3B-1 Celery + Scrape API**

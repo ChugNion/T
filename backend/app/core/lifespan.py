@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -21,6 +22,12 @@ async def lifespan(app: FastAPI):
 
     setup_logging(debug=settings.debug, log_level=settings.log_level)
     logger.info("Starting %s [%s]", settings.app_name, settings.app_env)
+
+    if os.getenv("TREND_HUNTER_TESTING") == "1":
+        logger.info("Test mode: skipping Postgres/Redis initialization")
+        app.state.settings = settings
+        yield
+        return
 
     init_db(
         settings.database_url,
